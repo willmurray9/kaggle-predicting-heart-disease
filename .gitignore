@@ -1,0 +1,20 @@
+# Python
+venv/
+__pycache__/
+*.pyc
+
+# Data files (too large for git)
+*.csv
+*.zip
+
+# Credentials
+.kaggle/
+
+# OS
+.DS_Store
+
+# CatBoost artifacts
+catboost_info/
+
+# Logs
+output.log
