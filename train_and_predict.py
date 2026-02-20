@@ -13,7 +13,6 @@ from sklearn.model_selection import StratifiedKFold
 from sklearn.metrics import roc_auc_score
 from sklearn.preprocessing import LabelEncoder
 from sklearn.linear_model import LogisticRegression
-from sklearn.ensemble import ExtraTreesClassifier
 import xgboost as xgb
 import lightgbm as lgb
 from catboost import CatBoostClassifier
@@ -31,7 +30,6 @@ FINAL_FOLDS = 5
 TUNE_FOLDS = 3
 TUNE_SAMPLE = 80_000
 N_OPTUNA_TRIALS = 35
-N_ET_TRIALS = 20
 EARLY_STOP = 100
 TE_SMOOTHING = 50
 np.random.seed(SEEDS[0])
@@ -260,33 +258,6 @@ def tune_cb():
     return study.best_params
 
 
-def tune_et():
-    log(f"\nTuning ExtraTrees ({N_ET_TRIALS} trials, {TUNE_FOLDS}-fold)...")
-    t0 = time.time()
-
-    def obj(trial):
-        p = {
-            "n_estimators": 1000, "random_state": SEEDS[0], "n_jobs": -1,
-            "max_depth": trial.suggest_int("max_depth", 10, 50),
-            "min_samples_split": trial.suggest_int("min_samples_split", 2, 20),
-            "min_samples_leaf": trial.suggest_int("min_samples_leaf", 1, 10),
-            "max_features": trial.suggest_float("max_features", 0.3, 0.8),
-        }
-        skf = StratifiedKFold(n_splits=TUNE_FOLDS, shuffle=True, random_state=SEEDS[0])
-        scores = []
-        for tr, va in skf.split(X_tune, y_tune):
-            m = ExtraTreesClassifier(**p)
-            m.fit(X_tune[tr], y_tune[tr])
-            scores.append(roc_auc_score(y_tune[va], m.predict_proba(X_tune[va])[:, 1]))
-        return np.mean(scores)
-
-    study = optuna.create_study(
-        direction="maximize", sampler=optuna.samplers.TPESampler(seed=SEEDS[0])
-    )
-    study.optimize(obj, n_trials=N_ET_TRIALS)
-    log(f"  Best ET AUC: {study.best_value:.6f}  ({time.time()-t0:.0f}s)")
-    return study.best_params
-
 
 # ── 7. Final Training with Seed Averaging ──────────────────────────────────────
 
@@ -355,7 +326,6 @@ if __name__ == "__main__":
     xgb_bp = tune_xgb()
     lgb_bp = tune_lgb()
     cb_bp = tune_cb()
-    et_bp = tune_et()
 
     # ── Phase 2: Train with seed averaging ─────────────────────────────────────
 
@@ -368,9 +338,6 @@ if __name__ == "__main__":
 
     def fit_cb(m, Xtr, ytr, Xva, yva):
         m.fit(Xtr, ytr, eval_set=(Xva, yva), verbose=0)
-
-    def fit_et(m, Xtr, ytr, _Xva, _yva):
-        m.fit(Xtr, ytr)
 
     xgb_oof, xgb_tp, xgb_auc = train_with_seeds(
         "XGBoost",
@@ -395,44 +362,49 @@ if __name__ == "__main__":
             early_stopping_rounds=EARLY_STOP, **cb_bp),
         fit_cb)
 
-    et_oof, et_tp, et_auc = train_with_seeds(
-        "ExtraTrees",
-        lambda s: ExtraTreesClassifier(
-            n_estimators=2000, random_state=s, n_jobs=-1, **et_bp),
-        fit_et)
-
     # ── Phase 3: Ensemble ──────────────────────────────────────────────────────
     log("\n" + "=" * 60)
     log("ENSEMBLE")
     log("=" * 60)
 
-    oofs = [xgb_oof, lgb_oof, cb_oof, et_oof]
-    tps = [xgb_tp, lgb_tp, cb_tp, et_tp]
+    oofs = [xgb_oof, lgb_oof, cb_oof]
+    tps = [xgb_tp, lgb_tp, cb_tp]
+    names = ["XGB", "LGB", "CB"]
 
-    # Rank averaging
-    log("\nRank averaging (4 models)...")
+    # Method 1: Optimised weight blend (v1 approach)
+    log("\nWeight-optimised blend (3 models)...")
+    best_w_auc, best_w = 0, None
+    for w1 in np.linspace(0, 1, 51):
+        for w2 in np.linspace(0, 1 - w1, 51):
+            w3 = 1 - w1 - w2
+            auc = roc_auc_score(y_all, w1 * oofs[0] + w2 * oofs[1] + w3 * oofs[2])
+            if auc > best_w_auc:
+                best_w_auc, best_w = auc, (w1, w2, w3)
+    w_tp = best_w[0] * tps[0] + best_w[1] * tps[1] + best_w[2] * tps[2]
+    log(f"  Weights: XGB={best_w[0]:.3f} LGB={best_w[1]:.3f} CB={best_w[2]:.3f}")
+    log(f"  Weight-blend OOF AUC: {best_w_auc:.6f}")
+
+    # Method 2: Rank averaging
+    log("\nRank averaging (3 models)...")
     rank_oof = rank_average(oofs)
     rank_tp = rank_average(tps)
     rank_auc = roc_auc_score(y_all, rank_oof)
     log(f"  Rank-avg OOF AUC: {rank_auc:.6f}")
 
-    # Stacking
+    # Method 3: Stacking
     log("\nStacking (LogisticRegression on OOF)...")
     stack_oof, stack_tp, stack_auc = stack_models(oofs, tps, y_all)
 
-    # Blend rank-avg and stacking (search in rank space for AUC optimality)
-    log("\nBlending rank-avg + stacking...")
-    best_blend_auc, best_alpha = 0, 0.5
-    for alpha in np.linspace(0, 1, 101):
-        blend = alpha * rankdata(stack_oof) + (1 - alpha) * rank_oof
-        auc = roc_auc_score(y_all, blend)
-        if auc > best_blend_auc:
-            best_blend_auc, best_alpha = auc, alpha
-    log(f"  Best alpha = {best_alpha:.2f} (stack={best_alpha:.0%}, rank={1 - best_alpha:.0%})")
-    log(f"  Blend OOF AUC: {best_blend_auc:.6f}")
+    # Pick the best ensemble method
+    results = [
+        ("Weight-blend", best_w_auc, w_tp),
+        ("Rank-avg", rank_auc, rank_tp),
+        ("Stacking", stack_auc, stack_tp),
+    ]
+    best_name, best_auc, best_tp = max(results, key=lambda x: x[1])
+    log(f"\nBest ensemble: {best_name} (OOF AUC: {best_auc:.6f})")
 
-    final_tp = best_alpha * rankdata(stack_tp) + (1 - best_alpha) * rank_tp
-    final_tp = (final_tp - final_tp.min()) / (final_tp.max() - final_tp.min())
+    final_tp = best_tp
 
     # ── Phase 4: Save ──────────────────────────────────────────────────────────
     sub = pd.DataFrame({"id": test_ids, "Heart Disease": final_tp})
@@ -447,8 +419,8 @@ if __name__ == "__main__":
     log(f"  XGB  seed-avg OOF AUC: {xgb_auc:.6f}")
     log(f"  LGB  seed-avg OOF AUC: {lgb_auc:.6f}")
     log(f"  CB   seed-avg OOF AUC: {cb_auc:.6f}")
-    log(f"  ET   seed-avg OOF AUC: {et_auc:.6f}")
+    log(f"  Weight-blend  OOF AUC: {best_w_auc:.6f}")
     log(f"  Rank-avg      OOF AUC: {rank_auc:.6f}")
     log(f"  Stacking      OOF AUC: {stack_auc:.6f}")
-    log(f"  Final blend   OOF AUC: {best_blend_auc:.6f}")
+    log(f"  BEST ({best_name:12s}) AUC: {best_auc:.6f}")
 
