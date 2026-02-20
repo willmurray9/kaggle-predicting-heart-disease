@@ -18,3 +18,4 @@ catboost_info/
 
 # Logs
 output.log
+nohup.out

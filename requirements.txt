@@ -1,5 +1,5 @@
 alembic==1.16.5
-bleach==6.2.0
+bleach==6.3.0
 catboost==1.2.8
 certifi==2026.1.4
 charset-normalizer==3.4.4
@@ -11,7 +11,8 @@ graphviz==0.21
 idna==3.11
 importlib_resources==6.5.2
 joblib==1.5.3
-kaggle==1.7.4.5
+kaggle==2.0.0
+kagglesdk==0.1.15
 kiwisolver==1.4.7
 lightgbm==4.6.0
 Mako==1.3.10
